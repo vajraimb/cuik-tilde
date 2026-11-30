@@ -668,7 +668,13 @@ static TB_Node* ideal_bits(TB_Function* f, TB_Node* n) {
         int bits = tb_data_type_bit_size(NULL, n->dt.type);
 
         // (or (shl a 24) (shr a 40)) => (rol a 24)
-        if (a->type == TB_SHL && b->type == TB_SHR) {
+        // PATCH(odin-tilde): only where the machine rotate is exact. The a64
+        // lowering turns ROL into ROR by (bits - k) on a full register, which
+        // for an 8- or 16-bit value drops the bits the small rotate was
+        // supposed to bring back in: `x << 1 | x >> 7` on a u8 came out 0
+        // (core:math/bits rotate_left8 once it was inlined). Keep the two
+        // shifts there.
+        if ((bits == 32 || bits == 64) && a->type == TB_SHL && b->type == TB_SHR) {
             uint64_t shl_amt, shr_amt;
             if (a->inputs[1] == b->inputs[1] &&
                 get_int_const(a->inputs[2], &shl_amt) &&

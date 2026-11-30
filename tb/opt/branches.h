@@ -48,16 +48,38 @@ static TB_Node* prune_region(TB_Function* f, TB_Node* n) {
 
                 TB_Node* phi  = USERN(use);
                 TB_Node* init = phi->inputs[1];
-                if (phi == init && phi->user_count == 1) {
-                    tb_kill_node(f, phi);
+                // PATCH(odin-tilde): a phi whose remaining value has no
+                // definition apart from itself is poison: a loop header phi
+                // once the entry edge was pruned. When that value is the phi
+                // itself, subsume_node(phi, phi) moved nothing; when it merely
+                // depends on the phi (i = i + 1 coming back on the live latch)
+                // subsume_node2 skips the cyclic user, the phi stayed a user
+                // of the region and this loop never advanced (a math/big
+                // program spun here forever). Either way it is unreachable.
+                bool cyclic = phi == init || init == NULL;
+                if (!cyclic && !NODE_ISA(init, REGION) && init->type != TB_PHI) {
+                    FOR_USERS(u, phi) {
+                        if (USERN(u) == init) { cyclic = true; break; }
+                    }
+                }
+                if (cyclic) {
+                    subsume_node(f, phi, make_poison(f, phi->dt));
                 } else {
-                    subsume_node(f, USERN(use), USERN(use)->inputs[1]);
+                    subsume_node(f, phi, init);
                 }
             } else {
                 i += 1;
             }
         }
 
+        // PATCH(odin-tilde): a loop header whose only predecessor left is its
+        // own back edge has no entry and is dead. Returning inputs[0] here
+        // returned the region itself, which idealize reports as a rewrite
+        // forever (an unreachable `for {}` — the inlined never-returning body
+        // under a dead branch — never left the peephole solver).
+        if (n->input_count == 1 && n->inputs[0] == n) {
+            return dead_node(f);
+        }
         return n->input_count == 1 ? n->inputs[0] : dead_node(f);
     }
 
@@ -82,7 +104,12 @@ static TB_Node* ideal_region(TB_Function* f, TB_Node* n) {
         size_t i = 0;
         while (i < n->input_count) {
             TB_Node* pred = n->inputs[i];
-            if (pred->type == TB_REGION && !is_dead_ctrl(f, pred)) {
+            // PATCH(odin-tilde): a region cannot be spliced into itself — an
+            // empty `for {}` is a loop header whose only back edge is its own
+            // control; splicing duplicated its inputs and (release builds,
+            // where the count check is gone) never left the loop. A region
+            // without predecessors has nothing to splice either.
+            if (pred->type == TB_REGION && pred->input_count > 0 && pred != n && !is_dead_ctrl(f, pred)) {
                 bool pure = true;
                 FOR_USERS(u, pred) {
                     TB_Node* un = USERN(u);

@@ -589,6 +589,14 @@ static Lattice* value_phi(TB_Function* f, TB_Node* n) {
 }
 
 static TB_Node* identity_select(TB_Function* f, TB_Node* n) {
+    // PATCH(odin-tilde): same value on both arms is the value, whatever the
+    // condition says. The diamond->select rewrite (branches.h) produces these
+    // when a merged if has a phi whose two inputs agree, and on a loop header
+    // such a select (arms = the header phi itself) never settles the solver.
+    if (n->inputs[2] == n->inputs[3]) {
+        return n->inputs[2];
+    }
+
     Lattice* pred = lattice_truthy(latuni_get(f, n->inputs[1]));
     if (pred == &TRUE_IN_THE_SKY) {
         return n->inputs[2];
@@ -1242,6 +1250,21 @@ static void migrate_type(TB_Function* f, TB_Node* n, TB_Node* k) {
 // because certain optimizations apply when things are the same
 // we mark ALL users including the ones who didn't get changed
 // when subsuming.
+//
+// NOTE(odin-tilde): that "ALL" is load-bearing. Marking only the users that
+// moved over from n (whenever joining n's type into k left k's lattice
+// alone) looked equivalent and took runtime@write_write_type from 3.7e9
+// worklist pushes down to a linear count, but it miscompiled crypto's
+// SM3/incremental test with the inliner off: the solver does depend on
+// re-visiting k's unchanged users after a subsume. The quadratic cost only
+// shows up with inlining on (one GVN'd poison node with tens of thousands
+// of users), see PROGRESS.md.
+static void subsume_and_mark(TB_Function* f, TB_Node* n, TB_Node* k) {
+    migrate_type(f, n, k);
+    subsume_node(f, n, k);
+    mark_users(f, k);
+}
+
 static TB_Node* peephole(TB_Function* f, TB_Node* n, bool see_users) {
     TB_OPTLOG(PEEP, printf("PEEP t=%d? ", ++f->stats.time), tb_print_dumb_node(NULL, n));
 
@@ -1267,8 +1290,7 @@ static TB_Node* peephole(TB_Function* f, TB_Node* n, bool see_users) {
 
         // transfer users from n -> k
         if (n != k) {
-            migrate_type(f, n, k);
-            subsume_node(f, n, k);
+            subsume_and_mark(f, n, k);
             n = k;
         }
 
@@ -1383,9 +1405,7 @@ static TB_Node* peephole(TB_Function* f, TB_Node* n, bool see_users) {
             mark_node_n_users(f, n->inputs[0]);
         }
 
-        migrate_type(f, n, k);
-        subsume_node(f, n, k);
-        mark_users(f, k);
+        subsume_and_mark(f, n, k);
         return k;
     }
 
@@ -1402,9 +1422,7 @@ static TB_Node* peephole(TB_Function* f, TB_Node* n, bool see_users) {
 
             TB_OPTLOG(PEEP, printf(" => \x1b[95mGVN %%%u\x1b[0m\n", k->gvn));
 
-            migrate_type(f, n, k);
-            subsume_node(f, n, k);
-            mark_users(f, k);
+            subsume_and_mark(f, n, k);
             return k;
         }
     }
@@ -1748,7 +1766,24 @@ bool tb_opt(TB_Function* f, TB_Worklist* ws, bool preserve_types) {
 
         // minor opts
         cuikperf_region_start("minor opts", NULL);
+        int minor_rounds = 0;
+        // PATCH(odin-tilde): termination guard. mem2reg and the peeps can
+        // ping-pong forever on one function (a phi whose every input is the
+        // poison of a never-stored local is built by tb_opt_locals and folded
+        // away again by identity_phi, round after round — seen on fmt@fmt_arg
+        // once io.write_rune/io.write were inlined into it). Every pass here
+        // leaves a complete graph, so stopping between two rounds only costs
+        // optimization, whereas the loop never ends. TB_OPT_MAX_MINOR=<n>
+        // overrides the limit; TB_OPT_LIMIT_WARN=1 reports each capped function.
+        static int tb_opt_max_minor = -1;
+        if (tb_opt_max_minor < 0) { const char* s = getenv("TB_OPT_MAX_MINOR"); tb_opt_max_minor = s ? atoi(s) : 48; }
         while (worklist_count(f->worklist) > 0) {
+            if (minor_rounds >= tb_opt_max_minor) {
+                if (getenv("TB_OPT_LIMIT_WARN")) { fprintf(stderr, "[tb] optimizer minor-round limit (%d) reached in %s\n", tb_opt_max_minor, f->super.name); }
+                worklist_clear(f->worklist);
+                break;
+            }
+            minor_rounds++;
             TB_OPTDEBUG(PASSES)(printf("      * Peeps (%d nodes)\n", worklist_count(f->worklist)));
 
             // combined pessimistic solver

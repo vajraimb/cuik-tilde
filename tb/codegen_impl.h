@@ -201,8 +201,15 @@ static void sequentialize_reg_copies(Ctx* ctx) {
                     if (!done[a]) { tmp[out++] = bb->items[i + a]; }
                 }
                 size_t extra = out > count ? out - count : 0;
-                FOR_N(k, 0, extra) {
-                    aarray_insert(bb->items, i, NULL);
+                if (extra > 0) {
+                    // Make room for the cycle-breaking holds. aarray_insert only
+                    // grows the array to cover an index, it does not shift the
+                    // tail; writing the longer sequence in place overwrote the
+                    // items after the run — the block's terminator when the run
+                    // ends the block, so a loop latch lost its back edge.
+                    size_t len = aarray_length(bb->items);
+                    FOR_N(k, 0, extra) { aarray_push(bb->items, NULL); }
+                    memmove(&bb->items[i + out], &bb->items[i + count], (len - (i + count)) * sizeof(TB_Node*));
                 }
                 FOR_N(a, 0, out) {
                     bb->items[i + a] = tmp[a];

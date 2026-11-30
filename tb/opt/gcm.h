@@ -58,14 +58,23 @@ static TB_BasicBlock* sched_into_good_block(TB_Function* f, TB_GetLatency get_la
     }
 
     TB_BasicBlock* best = late;
+    TB_BasicBlock* orig = late;
+    // PATCH(odin-tilde): the walk up the dominator chain only ends at
+    // `early`; when the early block is not on that chain (the inputs were
+    // placed in a block that does not dominate the use block) it never
+    // does — the root's dominator is itself — and the compiler spun here
+    // forever (image/jpeg's load_from_context with its helpers inlined).
+    // Such a node simply stays where the late pass put it.
+    bool reached = false;
     for (;;) {
         if (late->freq < best->freq) {
             best = late;
         }
-        if (late == early) { break; }
+        if (late == early) { reached = true; break; }
+        if (late->dom == late) { break; }
         late = late->dom;
     }
-    return best;
+    return reached ? best : orig;
 }
 
 // schedule nodes such that they appear the least common

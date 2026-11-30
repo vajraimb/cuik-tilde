@@ -571,6 +571,9 @@ static TB_Node* process_sese(TB_Function* f, NL_Table* sese2set, LocalSplitter* 
                     if (phi_is_stub(val)) { phi_stub_materialize(f, val); }
                     if (phi_is_stub(phi)) {
                         // PATCH(odin-tilde): recorded, not linked — poison stays implicit until the phi is materialized
+                        // NOTE(odin-tilde): the predecessor's stub is materialized
+                        // eagerly (upstream order). Recording it lazily instead
+                        // miscompiled text/regex's optimizer with the inliner off.
                         phi_stub_record(f, phi, j, val);
                     } else {
                         if (val == NULL) {
@@ -777,16 +780,44 @@ static TB_Node* process_sese(TB_Function* f, NL_Table* sese2set, LocalSplitter* 
                             clobber = true;
                         }
 
-                        // clobber all stores if there's any partial writes
-                        // TODO(NeGate): allow for some partial clobbering.
-                        if (!clobber && idx >= 0) {
-                            memory_set_insert(f, non_aliasing, set, idx, ref);
-                        } else {
-                            TB_OPTLOG(MEMORY, printf("    CLOBBER\n"));
-
-                            memory_set_clear_except(non_aliasing, set);
-                            memory_set_insert(f, non_aliasing, set, 0, ref);
+                        // PATCH(odin-tilde): the set is sorted by offset and
+                        // searched with a binary search, so an overlapping
+                        // write has to take the entries it overlaps out before
+                        // the new one goes in at its sorted place. The old
+                        // clobber branch just inserted at index 0: the array
+                        // was unsorted from then on and later lookups could
+                        // land on a stale entry — a load of ctx.v3 was
+                        // forwarded the value from before two later stores
+                        // (siphash's _compress once it was inlined into its
+                        // caller's loop: every hash wrong).
+                        int first = idx, last = idx;
+                        bool partial = false;
+                        while (first > 0 && set->stores[first - 1].offset + set->stores[first - 1].size > ref.offset) {
+                            first--;
                         }
+                        while (last < set->cnt && set->stores[last].offset < ref.offset + ref.size) {
+                            last++;
+                        }
+                        FOR_N(q, first, last) {
+                            if (set->stores[q].offset != ref.offset || set->stores[q].size != ref.size) {
+                                partial = true;
+                            }
+                        }
+
+                        // clobber all stores if there's any overlapping write
+                        // TODO(NeGate): allow for some partial clobbering.
+                        // (As before the fix: the other bases' sets go too —
+                        // two base nodes can still be the same object at
+                        // runtime; text/regex's optimizer relies on it.)
+                        if (clobber || partial) {
+                            TB_OPTLOG(MEMORY, printf("    CLOBBER\n"));
+                            memory_set_clear_except(non_aliasing, set);
+                        }
+                        if (last > first) {
+                            memmove(&set->stores[first], &set->stores[last], (set->cnt - last) * sizeof(SimpleMemRef));
+                            set->cnt -= (last - first);
+                        }
+                        memory_set_insert(f, non_aliasing, set, first, ref);
                     }
                 }
                 }
@@ -903,6 +934,16 @@ static TB_Node* process_sese(TB_Function* f, NL_Table* sese2set, LocalSplitter* 
                   if (dbg && f->super.name && strstr(f->super.name, dbg)) {
                       printf("MEMFIX %s LOAD %%%u cat=0 base=%%%u off=%"PRId64" size=%"PRId64" val=%s\n", f->super.name, use_n->gvn, base->gvn, ref.offset, ref.size, val ? "SET" : "null");
                   } }
+            } else if (latest == NULL) {
+                // PATCH(odin-tilde): restored from upstream (TODO(NeGate):
+                // "this seems wrong"): a SESE walked a second time (loop
+                // re-evaluation) has no latest[] to forward from. A load of a
+                // local that only became one after the first walk (its
+                // address was an identity phi of the local's pointer until
+                // the peeps folded it) dereferenced NULL here —
+                // regex_optimizer@optimize_subtree segfaulted. Keep the local
+                // in memory so that load has something to read.
+                ctx->renames[cat - 1].is_alive = true;
             } else if (!ctx->renames[cat - 1].is_mem) {
                 TB_ASSERT(use_n->type == TB_LOAD);
                 val = node_or_poison(f, latest[cat], use_n->dt);
@@ -1401,6 +1442,26 @@ int tb_opt_locals(TB_Function* f) {
         CUIK_TIMED_BLOCK("kill nodes") {
             FOR_N(i, 0, ctx.local_count) if (!ctx.renames[i].is_alive) {
                 if (addr_value_escapes(ctx.renames[i].addr)) {
+                    continue;
+                }
+                // PATCH(odin-tilde): a load the walk never reached still reads
+                // this local. That happens for code in a block the peeps have
+                // since cut off (its memory chain starts at a poison node, so
+                // postorder_memory does not visit it). Killing the local left
+                // the load with a dead address and tripped compaction's
+               	// "dangling input" assert (seen on inlined io.write bodies).
+                // Such a local is simply not promoted.
+                bool unread = false;
+                FOR_USERS(u, ctx.renames[i].addr) {
+                    TB_Node* un = USERN(u);
+                    if (un->type != TB_STORE && un->type != TB_DEAD_STORE && un->type != TB_PTR_OFFSET &&
+                        un->type != TB_MEMSET && un->type != TB_MEMCPY) {
+                        unread = true;
+                        break;
+                    }
+                }
+                if (unread) {
+                    ctx.renames[i].is_alive = true;
                     continue;
                 }
                 // discover all dead stores and addresses

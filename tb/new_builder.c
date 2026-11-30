@@ -234,9 +234,17 @@ void tb_builder_exit(TB_GraphBuilder* g) {
         tb_kill_node(f, ret->inputs[0]);
 
         int last = f->root_node->input_count - 1;
-        assert(last != 1);
-
-        TB_Node* last_n = f->root_node->inputs[last];
+        // PATCH(odin-tilde): upstream asserts last != 1, i.e. that some other
+        // root input exists to move over the dead return. A leaf with neither
+        // locals nor constants has none — `proc() -> int { for {} }` aborted
+        // here. Codegen reads the root's input 1 without a NULL check
+        // (construct_prologue_epilogue), so park a constant there instead.
+        TB_Node* last_n;
+        if (last == 1) {
+            last_n = tb_builder_uint(g, TB_TYPE_I32, 0);
+        } else {
+            last_n = f->root_node->inputs[last];
+        }
         set_input(f, f->root_node, NULL, last);
         set_input(f, f->root_node, last_n, 1);
         f->root_node->input_count--;
