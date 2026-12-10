@@ -107,6 +107,26 @@ static void kill_offset_stores(TB_Worklist* ws, TB_Node* ptr) {
     }
 }
 
+// PATCH(odin-tilde, 2026-12-11): is this local still read anywhere reachable
+// through its address chain? The kill-nodes pass must not free the local
+// while a load (or any other non-store use) still points into it, or the
+// surviving PTR_OFFSET keeps a TB_NULL base. Walks nested offsets exactly
+// like addr_value_escapes does, but treats a LOAD as "unread" instead of as
+// an address use.
+static bool addr_chain_unread(TB_Node* p) {
+    FOR_USERS(u, p) {
+        TB_Node* un = USERN(u);
+        int ui = USERI(u);
+        if (un->type == TB_PTR_OFFSET && ui == 1) {
+            if (addr_chain_unread(un)) return true;
+        } else if (un->type != TB_STORE && un->type != TB_DEAD_STORE &&
+                   un->type != TB_MEMSET && un->type != TB_MEMCPY) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // The pointer's bits are used as a value (a field address stored into an any,
 // a call argument), not only as the address of a load or store. Killing the
 // local then leaves PTR_OFFSET with a null base and bundle_emit faults.
@@ -1449,17 +1469,16 @@ int tb_opt_locals(TB_Function* f) {
                 // since cut off (its memory chain starts at a poison node, so
                 // postorder_memory does not visit it). Killing the local left
                 // the load with a dead address and tripped compaction's
-               	// "dangling input" assert (seen on inlined io.write bodies).
+                // "dangling input" assert (seen on inlined io.write bodies).
                 // Such a local is simply not promoted.
-                bool unread = false;
-                FOR_USERS(u, ctx.renames[i].addr) {
-                    TB_Node* un = USERN(u);
-                    if (un->type != TB_STORE && un->type != TB_DEAD_STORE && un->type != TB_PTR_OFFSET &&
-                        un->type != TB_MEMSET && un->type != TB_MEMCPY) {
-                        unread = true;
-                        break;
-                    }
-                }
+                //
+                // PATCH(odin-tilde, 2026-12-11): the scan must walk through
+                // PTR_OFFSET bases. A load of a field (`off(local, k)` used as
+                // the address) is not a direct user of the local, so the old
+                // one-level check missed it and killed the base anyway — the
+                // offset then held a TB_NULL input and compaction asserted
+                // (encoding_cbor@tag_base64_marshal, inline-on).
+                bool unread = addr_chain_unread(ctx.renames[i].addr);
                 if (unread) {
                     ctx.renames[i].is_alive = true;
                     continue;

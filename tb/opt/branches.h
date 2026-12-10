@@ -950,6 +950,22 @@ static Lattice* value_branch(TB_Function* f, TB_Node* n) {
     return NULL;
 }
 
+// PATCH(odin-tilde, 2026-12-11): does `n` transitively depend on `target`?
+// 1 = yes, 0 = no, -1 = budget exhausted (unknown, caller stays conservative).
+static int node_depends_on(TB_Node* n, TB_Node* target, int* budget) {
+    if (n == NULL) { return 0; }
+    if (n == target) { return 1; }
+    if (--*budget < 0) { return -1; }
+
+    int result = 0;
+    FOR_N(i, 0, n->input_count) {
+        int d = node_depends_on(n->inputs[i], target, budget);
+        if (d == 1) { return 1; }
+        if (d < 0) { result = -1; }
+    }
+    return result;
+}
+
 static TB_Node* identity_phi(TB_Function* f, TB_Node* n) {
     TB_Node* same = NULL;
     if (f->gcf_nodes) {
@@ -978,6 +994,26 @@ static TB_Node* identity_phi(TB_Function* f, TB_Node* n) {
             // phi has no possible paths, simplify it into a poison
             return make_poison(f, n->dt);
         }
+    }
+
+    // PATCH(odin-tilde, 2026-12-11): a loop header phi whose entry edge is
+    // gone (control unreachable, or the entry value folded to poison) is left
+    // with only back-edge inputs. identity_phi would pick that back-edge value
+    // and fold the phi into it — e.g. a memory phi becomes the very store
+    // that reads it, and store->load forwarding then spins forever on the
+    // resulting load -> add -> store -> load cycle (math_big@internal_int_shr
+    // with internal_shrmod inlined). Leave the phi alone here; pruning the
+    // region (prune_region) applies its own cyclic-phi rule and knows the
+    // proper dead value. If the walk cannot prove independence either way,
+    // also leave it alone.
+    // Only memory phis: the load/store cycle that this guards against is a
+    // memory-chain phenomenon. Data/pointer phis keep upstream's fold —
+    // guarding every phi changed the x64 IR enough that the Rogers RA bailed
+    // on runtime@chacha8rand_refill_ref.
+    if (same != NULL && n->dt.type == TB_TAG_MEMORY) {
+        int budget = 512;
+        int d = node_depends_on(same, n, &budget);
+        if (d != 0) { return n; }
     }
     return same;
 }

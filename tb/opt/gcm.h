@@ -429,10 +429,21 @@ void tb_global_schedule(TB_Function* f, TB_Worklist* ws, TB_CFG cfg, bool early_
                         // aren't (x86 division), we can skip these here as they're technically
                         // unpinned.
                     } else if (n->type != TB_DEAD) {
+                        // PATCH(odin-tilde, 2026-12-11): a loop header that lost
+                        // its entry edge can leave a pinned node's control chain
+                        // cyclic (no scheduled block, no region on the walk).
+                        // Upstream spun here forever on math_big@internal_int_shr
+                        // once identity_phi stopped folding the loop phi into its
+                        // back edge. Cap the walk; an unresolved chain is an
+                        // unreachable loop and its pins are not emitted.
                         TB_Node* curr = n;
+                        int steps = 0;
                         while (bb == NULL) {
                             bb = f->scheduled[curr->gvn];
                             if (curr->type == TB_DEAD || NODE_ISA(curr, REGION)) { // dead block? odd
+                                break;
+                            }
+                            if (++steps > 4096) {
                                 break;
                             }
                             curr = curr->inputs[0];

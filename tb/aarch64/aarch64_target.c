@@ -107,6 +107,37 @@ typedef struct {
 static _Thread_local A64BrSite a64_br_sites[A64_MAX_BR_SITES];
 static _Thread_local int       a64_br_site_count;
 
+// b.cond 的 imm19 只有 ±1MB。内联后的大函数（math_big@_private_int_div_recursive
+// 发射到 1.27MB）会让普通 if 的目标超程。超程时改发跳板：
+//   b.!cc +8   ; 条件不成立时跳过下一条
+//   b target   ; 条件成立时走 B26 远跳
+// 前向目标在“大函数”里一律预留跳板（距离发射时未知）；小函数保持单条
+// b.cond（整个函数不足 1MB，任何目标都在范围内）。阈值按 IR 节点数估计。
+#define A64_FAR_BRANCH_NODES 4096
+
+static void a64_emit_branch(TB_CGEmitter* e, uint32_t inst, int label, A64FixupKind kind);
+
+static void a64_emit_cond_branch(struct Ctx* ctx, TB_CGEmitter* e, uint32_t cc, int label) {
+    uint32_t curr = e->labels[label];
+    bool far;
+    if (curr & 0x80000000u) {
+        // label already emitted: position is curr & ~0x80000000
+        int64_t delta = ((int64_t)(curr & ~0x80000000u) - (int64_t)e->count) >> 2;
+        far = !(delta >= -(1ll<<18) && delta < (1ll<<18));
+    } else {
+        // forward target, distance unknown: huge functions reserve a trampoline
+        far = ctx->f->node_count >= A64_FAR_BRANCH_NODES;
+    }
+
+    if (!far) {
+        a64_emit_branch(e, 0x54000000 | cc, label, A64_FIX_BCOND);
+    } else {
+        // inverse condition skips the unconditional branch below
+        EMIT4(e, 0x54000000 | (cc ^ 1) | (2u << 5));
+        a64_emit_branch(e, 0x14000000, label, A64_FIX_B26);
+    }
+}
+
 static void a64_patch_branch(TB_CGEmitter* e, uint32_t pos, uint32_t target, A64FixupKind kind) {
     int64_t delta = ((int64_t)target - (int64_t)pos) >> 2;
     if (kind == A64_FIX_B26) {
@@ -7327,7 +7358,7 @@ static void a64_emit_jcc_branches(Ctx* restrict ctx, TB_CGEmitter* e, TB_Node* n
         SWAP(int, succ[0], succ[1]);
     }
 
-    a64_emit_branch(e, 0x54000000 | (uint32_t) cc, succ[0], A64_FIX_BCOND);
+    a64_emit_cond_branch(ctx, e, (uint32_t) cc, succ[0]);
     if (ctx->fallthrough != succ[1]) {
         a64_emit_branch(e, 0x14000000, succ[1], A64_FIX_B26);
     }
@@ -7416,6 +7447,22 @@ static void bundle_emit(Ctx* restrict ctx, TB_CGEmitter* e, Bundle* bundle) {
             } else {
                 double d = TB_NODE_GET_EXTRA_T(n, TB_NodeFloat64)->value;
                 memcpy(&bits, &d, 8);
+            }
+
+            // 大函数里函数尾的 literal pool 可能超出 ldr 的 +1MB 范围
+            // （math_big@_private_int_div_school 发射到 3.3MB）。这时用
+            // movz/movk 把位模式装进 scratch GPR，再 fmov 到目标 FPR。
+            if (ctx->f->node_count >= A64_FAR_BRANCH_NODES) {
+                bool wide = n->dt.type == TB_TAG_F64;
+                dpimm_movewide(e, true, MOVZ, A64_SCRATCH, (uint16_t)(bits & 0xFFFF), 0);
+                for (int shift = 16; shift < 64; shift += 16) {
+                    uint16_t part = (uint16_t)(bits >> shift);
+                    if (part) {
+                        dpimm_movewide(e, true, MOVK, A64_SCRATCH, part, (uint8_t)shift);
+                    }
+                }
+                simd_dp_float2int(e, wide, wide ? Double : Single, FMOV_I2F, (GPR)dst, A64_SCRATCH, false);
+                break;
             }
 
             // 池项去重（8 字节/项，f32 用低 4 字节）
