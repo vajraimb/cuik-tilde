@@ -7454,11 +7454,13 @@ static void bundle_emit(Ctx* restrict ctx, TB_CGEmitter* e, Bundle* bundle) {
             // movz/movk 把位模式装进 scratch GPR，再 fmov 到目标 FPR。
             if (ctx->f->node_count >= A64_FAR_BRANCH_NODES) {
                 bool wide = n->dt.type == TB_TAG_F64;
+                // dpimm_movewide's last argument is the hw field (0..3, i.e.
+                // shift/16), not a byte shift.
                 dpimm_movewide(e, true, MOVZ, A64_SCRATCH, (uint16_t)(bits & 0xFFFF), 0);
-                for (int shift = 16; shift < 64; shift += 16) {
-                    uint16_t part = (uint16_t)(bits >> shift);
+                for (int hw = 1; hw < 4; hw++) {
+                    uint16_t part = (uint16_t)(bits >> (hw * 16));
                     if (part) {
-                        dpimm_movewide(e, true, MOVK, A64_SCRATCH, part, (uint8_t)shift);
+                        dpimm_movewide(e, true, MOVK, A64_SCRATCH, part, (uint8_t)hw);
                     }
                 }
                 simd_dp_float2int(e, wide, wide ? Double : Single, FMOV_I2F, (GPR)dst, A64_SCRATCH, false);

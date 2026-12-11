@@ -243,6 +243,12 @@ static TB_Node* cfg_get_pred(TB_CFG* cfg, TB_Node* n, int i) {
 
 static TB_BasicBlock* cfg_get_pred_bb(TB_CFG* cfg, TB_Node* n, int i) {
     n = n->inputs[i];
+    // PATCH(odin-tilde, 2026-12-11): cap the control-chain walk. A loop header
+    // that lost its entry edge can leave a cyclic chain here (math_big
+    // test_permutations_and_combinations with the inliner on); no block start,
+    // region or dead node ever shows up, so the walk never returns. NULL means
+    // the predecessor is not a block.
+    int steps = 0;
     for (;;) {
         ptrdiff_t search = nl_map_get(cfg->node_to_block, n);
         if (search >= 0) {
@@ -251,6 +257,9 @@ static TB_BasicBlock* cfg_get_pred_bb(TB_CFG* cfg, TB_Node* n, int i) {
             return NULL;
         }
 
+        if (n->input_count == 0 || ++steps > 4096) {
+            return NULL;
+        }
         n = n->inputs[0];
     }
 }

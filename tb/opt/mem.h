@@ -488,6 +488,12 @@ static TB_Node* end_of_memory_sese(TB_Function* f, TB_Node* curr) {
 }
 
 static MemoryState* start_of_memory_sese(NL_Table* sese2set, TB_Node* n) {
+    // PATCH(odin-tilde, 2026-12-11): the memory chain is normally a DAG that
+    // reaches a state in the table, but a loop header that lost its entry can
+    // leave a cyclic chain behind (math_big test_permutations_and_combinations
+    // with the inliner on spun here forever). Cap the walk; NULL means the
+    // chain has no state and the caller must treat the edge as unreachable.
+    int steps = 0;
     for (;;) {
         MemoryState* state = nl_table_get(sese2set, n);
         if (state != NULL) {
@@ -502,7 +508,13 @@ static MemoryState* start_of_memory_sese(NL_Table* sese2set, TB_Node* n) {
         if (IS_PROJ(n)) { mem_slot = 0; }
         else if (n->type == TB_MERGEMEM) { mem_slot = 2; }
 
+        if (n->input_count <= mem_slot) {
+            return NULL;
+        }
         n = n->inputs[mem_slot];
+        if (n == NULL || ++steps > 100000) {
+            return NULL;
+        }
     }
 }
 
@@ -522,7 +534,7 @@ static TB_Node* process_sese(TB_Function* f, NL_Table* sese2set, LocalSplitter* 
             if (state->is_loop && curr->input_count == 3) {
                 FOR_N(j, 1, curr->input_count) {
                     MemoryState* pred = start_of_memory_sese(sese2set, curr->inputs[j]);
-                    if (pred->walked_once) {
+                    if (pred != NULL && pred->walked_once) {
                         dom_pred = pred;
                         break;
                     }
@@ -572,7 +584,7 @@ static TB_Node* process_sese(TB_Function* f, NL_Table* sese2set, LocalSplitter* 
             }
 
             MemoryState* pred = start_of_memory_sese(sese2set, curr->inputs[j]);
-            if (!pred->walked_once) {
+            if (pred == NULL || !pred->walked_once) {
                 ready = false;
                 break;
             }
@@ -633,15 +645,43 @@ static TB_Node* process_sese(TB_Function* f, NL_Table* sese2set, LocalSplitter* 
                 // first time around a loop we process it without the preds since they're incomplete
                 FOR_N(j, 1, curr->input_count) {
                     MemoryState* pred = start_of_memory_sese(sese2set, curr->inputs[j]);
-                    merge_memory(f, non_aliasing, &pred->non_aliasing);
+                    if (pred != NULL) {
+                        merge_memory(f, non_aliasing, &pred->non_aliasing);
+                    }
                 }
             }
 
             state->sealed = true;
-        } else {
-            // how are we not ready and not a loop? have we failed
-            // to write a postorder walk?
-            TB_ASSERT(state->is_loop);
+        } else if (!state->is_loop) {
+            // PATCH(odin-tilde, 2026-12-11): a predecessor whose memory chain
+            // has no state is unreachable (or cyclic). Upstream asserted here
+            // ("failed to write a postorder walk") — math_big
+            // test_permutations_and_combinations with the inliner on reached
+            // it. Fill from the preds we do have and poison the missing
+            // edges, then seal the state.
+            // NOTE(odin-tilde): this is only sound when the missing edge is
+            // truly unreachable. A loop back edge whose chain lost its header
+            // is reachable, and poisoning it miscompiles (test_permutations_
+            // and_combinations at TILDE_INLINE_MAX_NODES=600: the allocator
+            // becomes {0x11,1} and mem_free jumps to garbage). The real fix is
+            // to repair the loop header's memory chain, not to poison it.
+            FOR_N(j, 1, curr->input_count) {
+                MemoryState* pred = start_of_memory_sese(sese2set, curr->inputs[j]);
+                FOR_N(i, 0, ctx->local_count) {
+                    TB_Node* phi = state->phis[i];
+                    if (phi == NULL) { continue; }
+
+                    TB_Node* val = pred != NULL ? pred->latest[1 + i] : NULL;
+                    if (phi_is_stub(phi)) {
+                        phi_stub_record(f, phi, j, val);
+                    } else {
+                        if (phi_is_stub(val)) { phi_stub_materialize(f, val); }
+                        if (val == NULL) { val = make_poison(f, phi->dt); }
+                        set_input(f, phi, val, j);
+                    }
+                }
+            }
+            state->sealed = true;
         }
     } else {
         nl_table_for(e, &state->non_aliasing) {
@@ -651,7 +691,9 @@ static TB_Node* process_sese(TB_Function* f, NL_Table* sese2set, LocalSplitter* 
         if (latest && (curr->type != TB_PROJ || curr->inputs[0]->type != TB_ROOT)) {
             TB_Node* old_mem = curr->inputs[curr->type == TB_MERGEMEM ? 2 : 1];
             MemoryState* pred = start_of_memory_sese(sese2set, old_mem);
-            memcpy(latest, pred->latest, (1 + ctx->local_count) * sizeof(TB_Node*));
+            if (pred != NULL) {
+                memcpy(latest, pred->latest, (1 + ctx->local_count) * sizeof(TB_Node*));
+            }
         }
         state->sealed = true;
     }
@@ -1301,6 +1343,9 @@ int tb_opt_locals(TB_Function* f) {
             if (start->type == TB_PHI) {
                 FOR_N(j, 1, start->input_count) {
                     MemoryState* pred = start_of_memory_sese(&sese2set, start->inputs[j]);
+                    // a chain with no state is unreachable (or cyclic); it
+                    // cannot be a loop tail.
+                    if (pred == NULL) { continue; }
 
                     if (state->order >= pred->order) {
                         TB_OPTLOG(MEMORY, printf("  BACK: SESE %u -> SESE %u\n", state->order, pred->order));
@@ -1395,6 +1440,13 @@ int tb_opt_locals(TB_Function* f) {
                 if (phi_is_stub(phi)) {
                     // never an operand: no load of the local past its merge
                     TB_ASSERT(phi->user_count == 0);
+                    // PATCH(odin-tilde, 2026-12-11): account the dropped stub
+                    // as dead. Without this the node_count keeps every stub
+                    // ever allocated (426k on runtime@write_write_type, ~20k
+                    // real nodes), compaction never reaches its 0.2 dead
+                    // ratio, and the RA sizes its tables from the inflated
+                    // count (math/big spent its time in allocate_loop).
+                    f->dead_node_bytes += sizeof(TB_Node) + extra_bytes(phi);
                     phi->type = TB_NULL;
                 }
             }

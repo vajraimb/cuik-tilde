@@ -210,6 +210,24 @@ static void compute_dominators(TB_Function* f, TB_Worklist* ws, TB_CFG cfg) {
     size_t block_count = aarray_length(cfg.blocks);
     TB_BasicBlock* blocks = &cfg.blocks[0];
 
+    // PATCH(odin-tilde, 2026-12-11): cache each block's predecessor blocks.
+    // cfg_get_pred_bb walks the control chain and does a map lookup per step;
+    // the iterative dominator loop repeated that walk on every pass
+    // (math_big test_permutations_and_combinations with the inliner on spent
+    // minutes here). The CFG is static, so compute the list once.
+    size_t total_preds = 0;
+    FOR_N(i, 0, block_count) { total_preds += blocks[i].start->input_count; }
+    TB_BasicBlock** preds = tb_arena_alloc(&f->tmp_arena, (total_preds ? total_preds : 1) * sizeof(TB_BasicBlock*));
+    size_t* pred_off = tb_arena_alloc(&f->tmp_arena, (block_count + 1) * sizeof(size_t));
+    pred_off[0] = 0;
+    FOR_N(i, 0, block_count) {
+        TB_Node* start = blocks[i].start;
+        pred_off[i + 1] = pred_off[i];
+        FOR_N(j, 0, start->input_count) {
+            preds[pred_off[i + 1]++] = cfg_get_pred_bb(&cfg, start, j);
+        }
+    }
+
     // entry block dominates itself
     blocks[0].dom_depth = 0;
     blocks[0].dom = &blocks[0];
@@ -222,11 +240,10 @@ static void compute_dominators(TB_Function* f, TB_Worklist* ws, TB_CFG cfg) {
         FOR_N(i, 1, block_count) {
             TB_BasicBlock* bb = &blocks[i];
             TB_BasicBlock* new_idom = NULL;
-            TB_Node* b = bb->start;
 
             // for all predecessors, p, of b
-            FOR_N(j, 0, b->input_count) {
-                TB_BasicBlock* p = cfg_get_pred_bb(&cfg, b, j);
+            for (size_t k = pred_off[i]; k < pred_off[i + 1]; k++) {
+                TB_BasicBlock* p = preds[k];
                 if (p == NULL) { continue; }
 
                 // not computed, we'll wait for now

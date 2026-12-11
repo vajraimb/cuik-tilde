@@ -585,6 +585,10 @@ TB_FunctionPrototype* tb_function_get_prototype(TB_Function* f) {
     return f->prototype;
 }
 
+size_t tb_function_node_count(TB_Function* f) {
+    return f->node_count;
+}
+
 void tb_function_destroy(TB_Function* f) {
     f->super.tag = TB_SYMBOL_DEAD;
     nl_hashset_free(f->gvn_nodes);
