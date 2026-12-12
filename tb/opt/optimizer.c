@@ -1677,6 +1677,72 @@ static void* zalloc(size_t s) {
     return ptr;
 }
 
+// PATCH(odin-tilde, 2026-12-12): kill dead value cycles. The peephole solver
+// can fold a phi into a value that only depends on the phi transitively,
+// leaving a closed value ring with no phi in it (netpbm@_parse_header_pnm
+// with the inliner on: cmp -> select -> sar -> cmp). Nothing uses the ring,
+// but every node has a user (the next node in the ring), so the
+// user_count-based dead-node elim never takes it; the a64 isel walks pinned
+// subtrees and never selects it, and the RA's constraint walk then hits an
+// unhandled TB_CMP. A node is live when it is reachable by walking inputs
+// from the root and the root's users; everything else is dropped.
+static void tb_dce_dead_values(TB_Function* f, TB_Worklist* ws) {
+    TB_Arena* tmp = &f->tmp_arena;
+    if (tmp->top == NULL) {
+        tb_arena_create(tmp, "Tmp");
+    }
+    TB_ArenaSavepoint sp = tb_arena_save(tmp);
+    ArenaArray(TB_Node*) all = aarray_create(tmp, TB_Node*, 128);
+
+    // every node linked into the graph
+    worklist_clear(ws);
+    worklist_push(ws, f->root_node);
+    for (size_t i = 0; i < dyn_array_length(ws->items); i++) {
+        TB_Node* n = ws->items[i];
+        aarray_push(all, n);
+        FOR_USERS(u, n) { worklist_push(ws, USERN(u)); }
+    }
+
+    // live: inputs reachable from the root and the root's users
+    worklist_clear(ws);
+    worklist_push(ws, f->root_node);
+    FOR_USERS(u, f->root_node) { worklist_push(ws, USERN(u)); }
+    for (size_t i = 0; i < dyn_array_length(ws->items); i++) {
+        TB_Node* n = ws->items[i];
+        FOR_N(j, 0, n->input_count) {
+            if (n->inputs[j] != NULL) { worklist_push(ws, n->inputs[j]); }
+        }
+    }
+
+    int dead_count = 0;
+    TB_Node** dead = tb_arena_alloc(tmp, aarray_length(all) * sizeof(TB_Node*));
+    aarray_for(i, all) {
+        // projections are part of their source's tuple; the emitter looks
+        // them up by index (proj_with_index), so a dead one stays.
+        if (IS_PROJ(all[i])) { continue; }
+        if (!worklist_test(ws, all[i])) {
+            dead[dead_count++] = all[i];
+        }
+    }
+
+    if (dead_count > 0) {
+        // drop the ring's internal edges first so every dead node's
+        // user_count reaches 0 (remove_user's dead-node push is muted by
+        // detaching the worklist for the duration).
+        TB_Worklist* save = f->worklist;
+        f->worklist = NULL;
+        FOR_N(i, 0, dead_count) {
+            TB_Node* n = dead[i];
+            FOR_N(j, 0, n->input_count) { set_input(f, n, NULL, j); }
+        }
+        f->worklist = save;
+        FOR_N(i, 0, dead_count) { tb_violent_kill(f, dead[i]); }
+    }
+
+    worklist_clear(ws);
+    tb_arena_restore(tmp, sp);
+}
+
 bool tb_opt(TB_Function* f, TB_Worklist* ws, bool preserve_types) {
     if (f->super.tag != TB_SYMBOL_FUNCTION) {
         return false;
@@ -1979,6 +2045,7 @@ bool tb_opt(TB_Function* f, TB_Worklist* ws, bool preserve_types) {
             #endif
         }
     } while (dirty);
+    tb_dce_dead_values(f, ws);
     tb_opt_kill_dead_ivs(f);
     TB_ASSERT(worklist_count(ws) == 0);
     TB_ASSERT(tb_arena_is_empty(&f->tmp_arena));
