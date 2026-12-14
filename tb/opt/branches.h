@@ -1,4 +1,6 @@
 
+static int node_depends_on(TB_Node* n, TB_Node* target, int* budget);
+
 // we do this as part of peepholes and also the optimistic solver's rewrite phase
 static TB_Node* prune_region(TB_Function* f, TB_Node* n) {
     // if there's a dead loop, we need to expunge the body such that
@@ -60,6 +62,19 @@ static TB_Node* prune_region(TB_Function* f, TB_Node* n) {
                 if (!cyclic && !NODE_ISA(init, REGION) && init->type != TB_PHI) {
                     FOR_USERS(u, phi) {
                         if (USERN(u) == init) { cyclic = true; break; }
+                    }
+                    // PATCH(odin-tilde): a memory phi can reach the store it
+                    // would be folded into through a call's memory projection
+                    // (store -> call -> phi); the direct-user check misses that
+                    // ring and folding then creates a store<->call cycle.
+                    // Restrict the transitive check to memory phis folding into
+                    // a store: the broader transitive check was tried before
+                    // and regressed cbor (start_of_memory_sese phi assert).
+                    if (!cyclic && phi->dt.type == TB_TAG_MEMORY && init->type == TB_STORE) {
+                        int budget = 512;
+                        if (node_depends_on(init, phi, &budget) == 1) {
+                            cyclic = true;
+                        }
                     }
                 }
                 if (cyclic) {
