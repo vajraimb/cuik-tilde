@@ -26,6 +26,7 @@ static bool alloc_types(TB_Function* f);
 static bool can_gvn(TB_Node* n);
 static void print_lattice(Lattice* l);
 static bool is_dead_ctrl(TB_Function* f, TB_Node* n);
+static bool is_dead_edge(TB_Function* f, TB_Node* n);
 
 static Lattice* value_of(TB_Function* f, TB_Node* n);
 static TB_Node* try_as_const(TB_Function* f, TB_Node* n, Lattice* l);
@@ -296,6 +297,29 @@ static void mark_node_n_users(TB_Function* f, TB_Node* n) {
 #include "interp.h"
 #include "dbg_server.h"
 #include "dbg.h"
+
+// PATCH(odin-tilde): a projection's cached lattice can be one solver step
+// behind the node it projects from — the projection is only revisited when
+// the worklist reaches it, while a consumer can be popped first. This resolves
+// the edge from the parent's tuple instead of the projection's cache.
+// regex_vm@create at threshold 80: the short-circuit if-conversion fold
+// (a && b => select(a,b,0)) rewrote an inner `if 1` whose else arm had already
+// been marked DEAD by the constant fold; the shared merge region then pruned
+// the else edge the fold had just made live again, the inlined
+// make_multi_pointer data != nil block disappeared and vm.threads stayed 0.
+static bool is_dead_edge(TB_Function* f, TB_Node* n) {
+    Lattice* l = latuni_get(f, n);
+    if (n->type == TB_PROJ && n->inputs[0] != NULL) {
+        Lattice* p = latuni_get(f, n->inputs[0]);
+        if (p->tag == LATTICE_TUPLE) {
+            int index = TB_NODE_GET_EXTRA_T(n, TB_NodeProj)->index;
+            if (index >= 0 && index < (int)p->_elem_count) {
+                l = lattice_as_dt(f, n->dt, p->elems[index]);
+            }
+        }
+    }
+    return l == &TOP_IN_THE_SKY || l == &DEAD_IN_THE_SKY;
+}
 
 static bool is_dead_ctrl(TB_Function* f, TB_Node* n) {
     Lattice* l = latuni_get(f, n);

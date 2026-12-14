@@ -778,7 +778,17 @@ static TB_Node* ideal_if(TB_Function* f, TB_Node* n) {
                 shared_edge == shared_edge2 &&
                 n->inputs[0]->user_count == 1 &&
                 USERN(other_proj)->user_count == 1 &&
-                USERN(other_proj2)->user_count == 1
+                USERN(other_proj2)->user_count == 1 &&
+                // PATCH(odin-tilde): the fold below removes the outer branch's
+                // edge to the shared region and keeps the inner one, so the
+                // inner edge must be live. A constant inner condition (the
+                // `size_of(E) != 0` arm of Odin's make_multi_pointer) can mark
+                // the inner else DEAD in the lattice before this fold runs;
+                // removing the outer else as well then leaves the shared
+                // region with no predecessors and kills the block that the
+                // fold was supposed to keep (regex_vm@create at threshold 80
+                // lost the data != nil path, so vm.threads stayed 0).
+                !is_dead_edge(f, USERN(other_proj2))
             ) {
                 TB_ASSERT(NODE_ISA(shared_edge, REGION));
                 int shared_i  = USERI(USERN(other_proj)->users);
