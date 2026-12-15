@@ -47,6 +47,16 @@ static TB_Node* ideal_select(TB_Function* f, TB_Node* n) {
         // select(x, 1, 0) => (x != 0)
         // select(x, 0, 1) => (x == 0)
         if ((tv == 1 && fv == 0) || (tv == 0 && fv == 1)) {
+            // PATCH(odin-tilde): pointer-typed selects of 1/0 show up after
+            // ideal_if's short-circuit fold keeps a truthy pointer condition
+            // (Odin's `if ptr != nil` becomes `if ptr`). TB_ZERO_EXT over a
+            // pointer dt has no backend support and value_zext asserts on the
+            // NULL module; only bool/integer selects can become cmp + ext.
+            // Leave the select as-is for other dts (examples/demo crash in
+            // math_big@internal_int_gcd).
+            if (n->dt.type != TB_TAG_BOOL && !TB_IS_INTEGER_TYPE(n->dt)) {
+                return NULL;
+            }
             TB_Node* false_node = make_int_node(f, TB_TYPE_BOOL, 0);
 
             TB_Node* cmp_node = tb_alloc_node(f, tv ? TB_CMP_NE : TB_CMP_EQ, TB_TYPE_BOOL, 3, sizeof(TB_NodeCompare));
@@ -133,6 +143,10 @@ static TB_Node* ideal_select(TB_Function* f, TB_Node* n) {
         if (true_imm && false_imm && on_true == 1 && on_false == 0) {
             if (n->dt.type == TB_TAG_BOOL) {
                 return src;
+            }
+            // see the pointer-dt guard above: don't make a pointer-typed zext
+            if (!TB_IS_INTEGER_TYPE(n->dt)) {
+                return NULL;
             }
 
             TB_Node* ext_node = tb_alloc_node(f, TB_ZERO_EXT, n->dt, 2, 0);
