@@ -24,7 +24,18 @@ static TB_Node* prune_region(TB_Function* f, TB_Node* n) {
                 TB_User* use = &n->users[j];
                 if (USERN(use)->type == TB_PHI && USERI(use) == 0) {
                     remove_input(f, USERN(use), i + 1);
-                    if (n->input_count == 0) { tb_kill_node(f, USERN(use)); continue; }
+                    if (n->input_count == 0) {
+                        // PATCH(odin-tilde): the region has no predecessors left,
+                        // so its phis are unreachable, but dead-body loads/stores
+                        // and other phis can still use them. Killing the phi
+                        // directly left those users with a TB_NULL input and
+                        // tripped compaction's moved_k != NULL assert
+                        // (tests/core/sys/posix test_arpa_inet at -o:speed).
+                        // Poison it and rewire through subsume_node instead.
+                        TB_Node* phi = USERN(use);
+                        subsume_node(f, phi, make_poison(f, phi->dt));
+                        continue;
+                    }
                 }
                 j++;
             }
