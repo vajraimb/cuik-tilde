@@ -600,14 +600,14 @@ static TB_Node* process_sese(TB_Function* f, NL_Table* sese2set, LocalSplitter* 
 
                     TB_Node* val = pred->latest[1 + i];
                     // a predecessor's value may itself be a stub from an earlier merge
-                    if (phi_is_stub(val)) { phi_stub_materialize(f, val); }
                     if (phi_is_stub(phi)) {
                         // PATCH(odin-tilde): recorded, not linked — poison stays implicit until the phi is materialized
-                        // NOTE(odin-tilde): the predecessor's stub is materialized
-                        // eagerly (upstream order). Recording it lazily instead
-                        // miscompiled text/regex's optimizer with the inliner off.
+                        // NOTE(odin-tilde): the predecessor stub is not materialized
+                        // here; it is materialized when consumed (recursively
+                        // through phi_stub_materialize) or dropped unused.
                         phi_stub_record(f, phi, j, val);
                     } else {
+                        if (phi_is_stub(val)) { phi_stub_materialize(f, val); }
                         if (val == NULL) {
                             val = make_poison(f, phi->dt);
                             pred->latest[1 + i] = val;

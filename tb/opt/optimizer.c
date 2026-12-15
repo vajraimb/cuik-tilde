@@ -1417,7 +1417,19 @@ static TB_Node* peephole(TB_Function* f, TB_Node* n, bool see_users) {
 
     old_n_type = n->type;
     k = identity(f, n);
-    if (n != k) {
+    // PATCH(odin-tilde): if the identity replacement k still reads n, the
+    // two form a value cycle with no phi (e.g. select(c, add, add) where
+    // add reads the select). Subsuming n -> k would leave k's input on n;
+    // subsume_node skips that edge (a non-phi self-reference is invalid),
+    // n stays alive with k as its user, and marking k requeues n forever.
+    // Leave the ring to tb_dce_dead_values, which drops dead value cycles.
+    bool id_cycle = false;
+    if (n != k && !(NODE_ISA(k, REGION) || k->type == TB_PHI)) {
+        FOR_N(j, 0, k->input_count) {
+            if (k->inputs[j] == n) { id_cycle = true; break; }
+        }
+    }
+    if (n != k && !id_cycle) {
         #if TB_OPTDEBUG_STATS
         inc_nums(f->stats.identities, old_n_type);
         #endif

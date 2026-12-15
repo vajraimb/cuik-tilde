@@ -363,9 +363,26 @@ static TB_Node* tb_walk_to_bb_bounds(TB_Function* f, TB_Node* n) {
 }
 
 static bool tb_is_dom_of(TB_Function* f, TB_Node* expected_dom, TB_Node* n) {
-    n = tb_walk_to_bb_bounds(f, n);
+    // PATCH(odin-tilde): a region can keep an edge from an unreachable control
+    // cycle (control nodes with no CFG block, so f->doms is NULL all the way
+    // around — seen on crypto's pt_double_scalar_mul_generator_vartime after
+    // lazy stub materialization changed the peephole order). Walking
+    // inputs[0] for a bb bound then spins forever. Bail once the walk exceeds
+    // the graph size: an unreachable node is dominated by nothing.
+    int steps = 0;
+    while (f->doms[n->gvn] == NULL) {
+        if (n == expected_dom || n->input_count == 0 || n->inputs[0] == NULL || ++steps > 100000) {
+            return n == expected_dom;
+        }
+        TB_ASSERT(!NODE_ISA(n, REGION));
+        n = n->inputs[0];
+    }
+    steps = 0;
     while (n != expected_dom && n != f->doms[n->gvn]) {
         n = f->doms[n->gvn];
+        if (++steps > 100000) {
+            return false;
+        }
     }
     return n == expected_dom;
 }
