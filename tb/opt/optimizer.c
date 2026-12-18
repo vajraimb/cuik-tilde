@@ -1956,6 +1956,7 @@ bool tb_opt(TB_Function* f, TB_Worklist* ws, bool preserve_types) {
             STATS_ENTER(LOOP_FIND);
             LoopOpt ctx = loop_opt_begin(f);
             STATS_EXIT(LOOP_FIND);
+            progress |= ctx.progress;
             ////////////////////////////////
             // 2. Remove safepoints
             ////////////////////////////////

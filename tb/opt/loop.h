@@ -10,6 +10,10 @@ typedef struct {
 
     // PATCH(odin-tilde): pure-analysis loop finding (see LoopSCC.analyze_only)
     bool analyze_only;
+
+    // PATCH(odin-tilde): set when loop_opt_begin pruned unreachable region
+    // predecessors (graph changed before canonicalization).
+    bool progress;
 } LoopOpt;
 
 ////////////////////////////////
@@ -1325,12 +1329,73 @@ static LoopOpt loop_opt_begin(TB_Function* f) {
     TB_ASSERT(tb_arena_is_empty(&f->tmp_arena));
     TB_CFG cfg = tb_compute_cfg(f, f->worklist, &f->tmp_arena, true);
 
+    // PATCH(odin-tilde): drop region predecessors that have no reachable CFG
+    // block. The lattice defaults unknown control tokens to LIVE, so an
+    // orphaned control cycle (no path from the root control, e.g. the
+    // call/proj ring left behind on crypto's pt_double_scalar_mul_generator
+    // after lazy stub materialization changed peephole order) can keep a
+    // LIVE lattice and survive peephole-stage prune_region. Loop
+    // canonicalization then walks inputs[0] around that ring in tb_is_dom_of
+    // forever (the earlier fix bounded that walk with a 100k step guard).
+    // Mark every control node on each reachable block's chain and remove any
+    // region edge whose source isn't marked (updating matching phi inputs the
+    // same way prune_region does), so the dead ring never reaches the
+    // dominator walk and the step guard can be removed.
+    bool prune_progress = false;
+    {
+        size_t mark_n = tb_next_pow2(f->node_count + 16);
+        uint8_t* reachable = tb_arena_alloc(&f->tmp_arena, mark_n);
+        memset(reachable, 0, mark_n);
+        aarray_for(bi, cfg.blocks) {
+            TB_BasicBlock* bb = &cfg.blocks[bi];
+            TB_Node* cur = bb->start;
+            for (;;) {
+                if (cur->gvn < mark_n) { reachable[cur->gvn] = 1; }
+                if (cur == bb->end) { break; }
+                TB_Node* nxt = cfg_next_control0(cur);
+                if (nxt == NULL) { break; }
+                cur = nxt;
+            }
+        }
+        aarray_for(bi, cfg.blocks) {
+            TB_Node* n = cfg.blocks[bi].start;
+            if (!NODE_ISA(n, REGION)) { continue; }
+            size_t i = 0;
+            while (i < n->input_count) {
+                TB_Node* in = n->inputs[i];
+                if (in != NULL && (in->gvn >= mark_n || !reachable[in->gvn])) {
+                    remove_input(f, n, i);
+                    prune_progress = true;
+                    for (size_t j = 0; j < n->user_count;) {
+                        TB_User* use = &n->users[j];
+                        if (USERN(use)->type == TB_PHI && USERI(use) == 0) {
+                            TB_Node* phi = USERN(use);
+                            remove_input(f, phi, i + 1);
+                            if (n->input_count == 0) {
+                                subsume_node(f, phi, make_poison(f, phi->dt));
+                                continue;
+                            }
+                        }
+                        j++;
+                    }
+                } else {
+                    i++;
+                }
+            }
+            if (n->input_count != 2 && NODE_ISA(n, NATURAL_LOOP)) {
+                n->type = TB_REGION;
+                prune_progress = true;
+            }
+        }
+    }
+
     LoopOpt ctx;
-    ctx.f      = f;
-    ctx.cfg    = cfg;
-    ctx.ctrl_n = tb_next_pow2(f->node_count + 16);
-    ctx.ctrl   = tb_arena_alloc(&f->tmp_arena, ctx.ctrl_n * sizeof(TB_Node*));
+    ctx.f        = f;
+    ctx.cfg      = cfg;
+    ctx.ctrl_n   = tb_next_pow2(f->node_count + 16);
+    ctx.ctrl     = tb_arena_alloc(&f->tmp_arena, ctx.ctrl_n * sizeof(TB_Node*));
     ctx.loop_map = nl_table_alloc((f->node_count / 16) + 4);
+    ctx.progress = prune_progress;
 
     // loop analysis does dominators on the SoN directly, we do this so that we can mutate
     // the graph while maintaining doms but without the CFG (since it becomes less relevant
