@@ -127,6 +127,10 @@ typedef struct {
     uint64_t* pc_fxbits;
     size_t* pc_pos_off;
     size_t pc_blocks;
+    // PATCH(odin-tilde): per block, the highest item index that holds a PHI
+    // (-1 when none), so pc_dies_here doesn't rescan the rest of the block
+    // on every query (x86/tests: the block is thousands of items long).
+    int32_t* pc_phi_max;
     uint32_t** pc_pre;
     uint32_t* pc_pre_len;
     uint32_t* pc_pre_cap;
@@ -3169,9 +3173,8 @@ static bool pc_dies_here(Ctx* restrict ctx, Rogers* restrict ra, TB_Node* n, siz
     }
 
     // a phi behind n could lend an input of bb to a use-in-bb test
-    for (size_t k = (size_t)ra->order[n->gvn]; k < aarray_length(bb->items); k++) {
-        if (bb->items[k]->type == TB_PHI) { return false; }
-    }
+    size_t b = (size_t)(bb - ctx->cfg.blocks);
+    if (ra->pc_phi_max[b] >= ra->order[n->gvn]) { return false; }
 
     if (last - ra->order[n->gvn] > PC_WINDOW_MAX) { return false; }
     *last_use = last;
@@ -4621,6 +4624,15 @@ static bool allocate_loop(Ctx* restrict ctx, Rogers* restrict ra, TB_Arena* aren
         pc_words += (aarray_length(ctx->cfg.blocks[i].items) + 63) / 64;
     }
     ra->pc_pos_off[ctx->bb_count] = pc_words;
+    ra->pc_phi_max = tb_arena_alloc(arena, (ctx->bb_count + 1) * sizeof(int32_t));
+    FOR_N(i, 0, ctx->bb_count) {
+        TB_BasicBlock* bb = &ctx->cfg.blocks[i];
+        int32_t mx = -1;
+        FOR_N(j, 0, aarray_length(bb->items)) {
+            if (bb->items[j]->type == TB_PHI) { mx = (int32_t)j; }
+        }
+        ra->pc_phi_max[i] = mx;
+    }
     ra->pc_slept = tb_arena_alloc(arena, (pc_words + 1) * sizeof(uint64_t));
     ra->pc_fxbits = tb_arena_alloc(arena, (pc_words + 1) * sizeof(uint64_t));
     memset(ra->pc_slept, 0, (pc_words + 1) * sizeof(uint64_t));
