@@ -155,9 +155,9 @@ void tb_clear_anti_deps(TB_Function* f, TB_Worklist* ws) {
 // is walked once per load, into a stamp array that is never cleared: the
 // walk used to allocate and zero a node_count bitmap per query, which was a
 // fifth of the compile of core/encoding/entity's 100k-node function.
-// node_true_dep_begin starts the set for `from`; the passes call it at
-// their entry, and node_true_dep_reaches also restarts it on its own when
-// asked about another node.
+// node_true_dep_begin starts the set for `from`; node_true_dep_reaches
+// builds it lazily and restarts it when asked about another node, while
+// add_anti_deps only invalidates the cached set before its queries.
 static _Thread_local uint32_t* dep_stamp;
 static _Thread_local TB_Node** dep_stack;
 static _Thread_local size_t dep_cap;
@@ -275,8 +275,10 @@ static void anti_dep_walk_mem_out(TB_Function* f, TB_CFG* cfg, TB_Node* ld, TB_N
 }
 
 static void add_anti_deps(TB_Function* f, TB_CFG* cfg, TB_Node* ld, TB_Node* mem, TB_BasicBlock* early) {
-    // ld's true dependencies do not change while the anti-deps are added
-    node_true_dep_begin(f, ld);
+    // ld's true dependencies do not change while the anti-deps are added.
+    // Invalidate the cached set; node_true_dep_reaches builds it lazily on the
+    // first query, so a load with no memory writers to test pays nothing.
+    dep_from = NULL;
     add_anti_deps_rec(f, cfg, ld, mem, 0);
 }
 
@@ -619,7 +621,9 @@ void tb_global_schedule(TB_Function* f, TB_Worklist* ws, TB_CFG cfg, bool early_
 
                         lca = tb_late_sched(f, &cfg, lca, n);
                         if (lca != NULL && anti_mem != NULL) {
-                            node_true_dep_begin(f, n);
+                            // add_anti_deps above invalidated the true-dep set;
+                            // anti_dep_lca's node_true_dep_reaches rebuilds it on
+                            // first use for n (same load as add_anti_deps).
                             lca = anti_dep_lca(f, lca, n, anti_mem, 0);
                         }
 
