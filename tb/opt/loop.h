@@ -708,12 +708,15 @@ static bool find_latch_indvar(TB_Node* header, TB_Node* latch, TB_InductionVar* 
 
         // shit's scary if both are indvars, it's not "illegal" but also wtf
         bool backwards = false;
+        bool cond_stepper = false;
         TB_Node *indvar = NULL, *limit = NULL;
         if (indvar = affine_indvar(a, header), indvar) {
             limit = b;
+            cond_stepper = (a != indvar);
         } else if (indvar = affine_indvar(b, header), indvar) {
             limit = a;
             backwards = true;
+            cond_stepper = (b != indvar);
         }
 
         if (indvar) {
@@ -726,7 +729,8 @@ static bool find_latch_indvar(TB_Node* header, TB_Node* latch, TB_InductionVar* 
                 .end_cond = limit,
                 .phi  = indvar,
                 .step = TB_NODE_GET_EXTRA_T(op->inputs[2], TB_NodeInt)->value,
-                .backwards = backwards
+                .backwards = backwards,
+                .cond_stepper = cond_stepper
             };
 
             switch (type) {
@@ -814,7 +818,7 @@ static TB_Node* generate_loop_trip_count(TB_Function* f, TB_InductionVar var) {
     Lattice* start = latuni_get(f, var.phi->inputs[1]);
     TB_Node* range = NULL;
     if (var.end_cond) {
-        if (lattice_is_izero(start)) {
+        if (lattice_is_izero(start) && !var.cond_stepper) {
             range = var.end_cond;
         } else {
             range = make_int_binop(f, TB_SUB, var.end_cond, var.phi->inputs[1]);
@@ -829,6 +833,12 @@ static TB_Node* generate_loop_trip_count(TB_Function* f, TB_InductionVar var) {
             TB_Node* end_cond = make_int_node(f, var.phi->dt, end->_int.min);
             range = make_int_binop(f, TB_SUB, end_cond, var.phi->inputs[1]);
         }
+    }
+    if (var.cond_stepper) {
+        // the compare tests the stepped value; the iterations start one step
+        // later than phi's init, so remove one step from the range.
+        TB_Node* step_node = make_int_node(f, var.phi->dt, var.step);
+        range = make_int_binop(f, TB_SUB, range, step_node);
     }
 
     // if we're dealing with "<" then we wanna round our range up
@@ -1952,8 +1962,9 @@ static bool loop_opt_canonicalize(TB_Function* f, LoopOpt* ctx, TB_Worklist* tmp
                     // fixed trip count loops aren't *uncommon*
                     if (init && end) {
                         int64_t pad = step - (var.pred == IND_SLT || var.pred == IND_ULT ? 1 : 0);
-                        uint64_t trips = (*end - *init + pad) / step;
-                        uint64_t rem   = (*end - *init + pad) % step;
+                        int64_t adj = var.cond_stepper ? -step : 0;
+                        uint64_t trips = (*end - *init + pad + adj) / step;
+                        uint64_t rem   = (*end - *init + pad + adj) % step;
                         if (rem != 0 && var.pred == IND_NE) {
                             printf("        trips: overshoot\n");
                         } else {

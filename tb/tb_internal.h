@@ -426,6 +426,9 @@ typedef struct {
     //   while (limit <  ind) IND_LT
     TB_IndVarPredicate pred;
     bool backwards;
+    // PATCH(odin-tilde): the compare tests the stepper (phi + step) rather
+    // than the header phi; the trip count then starts one step later.
+    bool cond_stepper;
 
     // end_cond is NULL, we're exitting based on some constant
     TB_Node* end_cond;

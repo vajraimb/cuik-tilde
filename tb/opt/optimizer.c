@@ -510,10 +510,11 @@ static Lattice* value_phi(TB_Function* f, TB_Node* n) {
 
                     if (init->tag == LATTICE_INT && end->tag == LATTICE_INT) {
                         Lattice* range = value_arith_raw(f, TB_SUB, n->dt, end, init, false, false);
-                        if (var.step > 0 && range->_int.max > 0) {
+                        int64_t range_max = range->_int.max - (var.cond_stepper ? var.step : 0);
+                        if (var.step > 0 && range_max > 0) {
                             int64_t pad = var.step - (var.pred == IND_SLT || var.pred == IND_ULT ? 1 : 0);
-                            int64_t trips = (range->_int.max + pad) / var.step;
-                            int64_t rem   = range->_int.max % var.step;
+                            int64_t trips = (range_max + pad) / var.step;
+                            int64_t rem   = range_max % var.step;
                             if (rem == 0 || var.pred != IND_NE) {
                                 trips_max = trips;
                             }
