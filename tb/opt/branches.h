@@ -259,21 +259,26 @@ static TB_Node* ideal_region(TB_Function* f, TB_Node* n) {
         // there's no CFG effects in this loop
         TB_Node* latch = affine_loop_latch(n);
         if (latch && latch->inputs[0] == n) {
-            bool closed = true;
-            FOR_USERS(u, n) {
-                TB_Node* phi = USERN(u);
-                if (phi->type != TB_PHI) { continue; }
+            TB_InductionVar var;
+            bool closed = find_latch_indvar(n, latch, &var) && !var.backwards;
+            if (closed) {
+                FOR_USERS(u, n) {
+                    TB_Node* phi = USERN(u);
+                    if (phi->type != TB_PHI) { continue; }
 
-                // we wanna know loop bounds
-                uint64_t trips_min = 1, trips_max = UINT64_MAX;
-                if (find_affine_indvar(phi, n) == NULL) {
-                    closed = false;
-                    break;
+                    // PATCH(odin-tilde): trip_node uses var.phi->dt; skip
+                    // mixed-width IV loops instead of handing a wrong dt to
+                    // make_int_binop (odin_actor serialize_response_headers
+                    // tripped the dt assert in debug and crashed in release).
+                    if (phi->dt.raw != var.phi->dt.raw ||
+                        find_affine_indvar(phi, n) == NULL) {
+                        closed = false;
+                        break;
+                    }
                 }
             }
 
-            TB_InductionVar var;
-            if (closed && find_latch_indvar(n, latch, &var) && !var.backwards) {
+            if (closed) {
                 TB_Node* trip_node = generate_loop_trip_count(f, var);
 
                 // replace with closed-form equations
@@ -783,7 +788,12 @@ static TB_Node* ideal_if(TB_Function* f, TB_Node* n) {
     //   (a && b) => (a ? b : 0)
     //   (a || b) => (a ? 1 : b)
     //
-    if (n->inputs[0]->type == TB_PROJ && n->inputs[0]->inputs[0]->type == TB_IF) {
+    if (n->inputs[0]->type == TB_PROJ && n->inputs[0]->inputs[0]->type == TB_IF &&
+        n->inputs[0]->inputs[0] != n) {
+        // PATCH(odin-tilde): reject a branch whose control comes from its own
+        // projection (a self-looping latch). pred_branch is n itself then, and
+        // the merge below kills n before set_input rewiring it (odin_actor
+        // http_server@serialize_response_headers-0 crashed with dead n).
         TB_NodeProj* br_path = TB_NODE_GET_EXTRA(n->inputs[0]);
 
         int index = br_path->index;
