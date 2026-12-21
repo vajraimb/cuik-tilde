@@ -3195,7 +3195,7 @@ static bool pc_dies_here(Ctx* restrict ctx, Rogers* restrict ra, TB_Node* n, siz
 // blocks carry 0 and take the real test. For the fixed-mask vregs of
 // pc_fcand the pair is (vreg index, the member that is known to interfere,
 // or 0).
-static void pc_narrow_candidates(Ctx* restrict ctx, Rogers* restrict ra, int class, TB_Node* n, int last_use, bool with_fixed) {
+static void pc_narrow_candidates(Ctx* restrict ctx, Rogers* restrict ra, int class, TB_Node* n, int last_use, bool with_fixed, int want_reg) {
     TB_BasicBlock** scheduled = ctx->f->scheduled;
     TB_BasicBlock* bb = scheduled[n->gvn];
     size_t b = (size_t)(bb - ctx->cfg.blocks);
@@ -3223,7 +3223,8 @@ static void pc_narrow_candidates(Ctx* restrict ctx, Rogers* restrict ra, int cla
             pair[0] = g, pair[1] = sure;
             pc_push(ra->arena, (void**)&ra->pc_cand, &ra->pc_cand_len, &ra->pc_cand_cap, sizeof(pair), pair);
         }
-        if (with_fixed && o->mask != NULL && o->mask->class == class && fixed_reg_mask(o->mask) >= 0) {
+        if (with_fixed && o->mask != NULL && o->mask->class == class &&
+            fixed_reg_mask(o->mask) == want_reg) {
             pair[0] = (uint32_t)ov, pair[1] = sure ? g : 0;
             pc_push(ra->arena, (void**)&ra->pc_fcand, &ra->pc_fcand_len, &ra->pc_fcand_cap, sizeof(pair), pair);
         }
@@ -3260,6 +3261,8 @@ static void pc_narrow_candidates(Ctx* restrict ctx, Rogers* restrict ra, int cla
             } else {
                 fxd &= ~mask;
                 if (ov > 0) {
+                    VReg* fo = &ctx->vregs[ov];
+                    if (fo->mask == NULL || fo->mask->class != class || fixed_reg_mask(fo->mask) != want_reg) { continue; }
                     pair[0] = (uint32_t)ov, pair[1] = m->gvn;
                     pc_push(ra->arena, (void**)&ra->pc_fcand, &ra->pc_fcand_len, &ra->pc_fcand_cap, sizeof(pair), pair);
                 }
@@ -3284,6 +3287,8 @@ static void pc_narrow_candidates(Ctx* restrict ctx, Rogers* restrict ra, int cla
         FOR_N(t, 0, ra->pc_fx_act_len) {
             uint32_t g = ra->pc_fx_act[t];
             if (ra->pc_fx_act_last[t] > (uint32_t)self && ctx->vreg_map[g] > 0) {
+                VReg* fo = &ctx->vregs[ctx->vreg_map[g]];
+                if (fo->mask == NULL || fo->mask->class != class || fixed_reg_mask(fo->mask) != want_reg) { continue; }
                 pair[0] = (uint32_t)ctx->vreg_map[g], pair[1] = g;
                 pc_push(ra->arena, (void**)&ra->pc_fcand, &ra->pc_fcand_len, &ra->pc_fcand_cap, sizeof(pair), pair);
             }
@@ -3411,7 +3416,7 @@ static bool precolor_conflicts_index(Ctx* ctx, Rogers* ra, int vreg_id, size_t c
     int last_use = 0;
     if (class != REG_CLASS_STK && pc_dies_here(ctx, ra, set[0], cnt, set, scheduled, &last_use)) {
         ra->pc_stat[0]++;
-        pc_narrow_candidates(ctx, ra, class, set[0], last_use, true);
+        pc_narrow_candidates(ctx, ra, class, set[0], last_use, true, vreg->assigned);
         ra->pc_stat[2] += ra->pc_cand_len, ra->pc_stat[3] += ra->pc_fcand_len;
         PCCand* cand = (PCCand*)ra->pc_cand;
         FOR_N(t, 0, ra->pc_cand_len) {
@@ -3746,7 +3751,7 @@ static void pc_sleepers_range(Ctx* restrict ctx, Rogers* restrict ra, int def_cl
 
 // the sleepers that can be in `n`'s way, in reverse stack order, in pc_cand
 static void pc_sleepers_here(Ctx* restrict ctx, Rogers* restrict ra, int def_class, TB_Node* n, int last_use) {
-    pc_narrow_candidates(ctx, ra, def_class, n, last_use, false);
+    pc_narrow_candidates(ctx, ra, def_class, n, last_use, false, -1);
 
     // the scan visits the stack from its top; the set's index array says
     // where each candidate sits in it
