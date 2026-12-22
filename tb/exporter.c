@@ -17,6 +17,106 @@ static const IDebugFormat* find_debug_format(TB_DebugFormat debug_fmt) {
     }
 }
 
+typedef struct {
+    TB_Symbol** keys;
+    size_t cap;
+} TB_SymSet;
+
+static size_t tb_symset_hash(TB_Symbol* s) {
+    uintptr_t x = (uintptr_t)s;
+    x ^= x >> 33;
+    x *= (uintptr_t)0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    return (size_t)x;
+}
+
+// returns true if `s` was newly inserted
+static bool tb_symset_add(TB_SymSet* set, TB_Symbol* s) {
+    if (s == NULL) { return false; }
+    size_t mask = set->cap - 1;
+    size_t i = tb_symset_hash(s) & mask;
+    while (set->keys[i] != NULL) {
+        if (set->keys[i] == s) { return false; }
+        i = (i + 1) & mask;
+    }
+    set->keys[i] = s;
+    return true;
+}
+
+static bool tb_symset_has(TB_SymSet* set, TB_Symbol* s) {
+    if (s == NULL) { return false; }
+    size_t mask = set->cap - 1;
+    size_t i = tb_symset_hash(s) & mask;
+    while (set->keys[i] != NULL) {
+        if (set->keys[i] == s) { return true; }
+        i = (i + 1) & mask;
+    }
+    return false;
+}
+
+// Drop private functions/globals that no public symbol can reach. The Odin
+// tilde frontend queues every semantically referenced procedure, including
+// helpers that the LLVM backend's globaldce removes after inlining; without
+// this the Mach-O object keeps hundreds of unreachable functions (sculta
+// odin-cli: 556 funcs/~684KB text vs LLVM 159/~122KB).
+static void tb_prune_unused_symbols(TB_Module* m) {
+    size_t count = 0;
+    nbhs_for(entry, &m->symbols) { count++; }
+    if (count == 0) { return; }
+
+    TB_SymSet seen;
+    seen.cap = tb_next_pow2(count * 2 + 16);
+    seen.keys = calloc(seen.cap, sizeof(TB_Symbol*));
+    TB_Symbol** queue = malloc((count * 2 + 32) * sizeof(TB_Symbol*));
+    size_t head = 0, tail = 0;
+
+    // public functions/globals are externally visible roots
+    nbhs_for(entry, &m->symbols) {
+        TB_Symbol* s = *entry;
+        if (s->tag == TB_SYMBOL_EXTERNAL) { continue; }
+        if (s->linkage == TB_LINKAGE_PUBLIC && tb_symset_add(&seen, s)) {
+            queue[tail++] = s;
+        }
+    }
+    if (tail == 0) { free(seen.keys); free(queue); return; }
+
+    while (head < tail) {
+        TB_Symbol* s = queue[head++];
+        if (s->tag == TB_SYMBOL_FUNCTION) {
+            TB_Function* f = (TB_Function*)s;
+            TB_FunctionOutput* out = f->output;
+            if (out != NULL) {
+                for (TB_SymbolPatch* p = out->first_patch; p != NULL; p = p->next) {
+                    if (p->target != NULL && tb_symset_add(&seen, p->target)) {
+                        queue[tail++] = p->target;
+                    }
+                }
+            }
+        } else if (s->tag == TB_SYMBOL_GLOBAL) {
+            TB_Global* g = (TB_Global*)s;
+            for (uint32_t i = 0; i < g->obj_count; i++) {
+                if (g->objects[i].type == TB_INIT_OBJ_RELOC && g->objects[i].reloc != NULL) {
+                    TB_Symbol* r = g->objects[i].reloc;
+                    if (tb_symset_add(&seen, r)) {
+                        queue[tail++] = r;
+                    }
+                }
+            }
+        }
+    }
+
+    nbhs_for(entry, &m->symbols) {
+        TB_Symbol* s = *entry;
+        if (s->linkage != TB_LINKAGE_PRIVATE) { continue; }
+        if (s->tag != TB_SYMBOL_FUNCTION && s->tag != TB_SYMBOL_GLOBAL) { continue; }
+        if (!tb_symset_has(&seen, s)) {
+            s->tag = TB_SYMBOL_DEAD;
+        }
+    }
+    free(seen.keys);
+    free(queue);
+}
+
 TB_API TB_ExportBuffer tb_module_object_export(TB_Module* m, TB_Arena* dst_arena, TB_DebugFormat debug_fmt){
     typedef TB_ExportBuffer ExporterFn(TB_Module* restrict m, TB_Arena* dst_arena, const IDebugFormat* dbg);
 
@@ -31,6 +131,9 @@ TB_API TB_ExportBuffer tb_module_object_export(TB_Module* m, TB_Arena* dst_arena
     assert(fn[m->target_system] != NULL && "TODO");
     TB_ExportBuffer e;
     CUIK_TIMED_BLOCK("export") {
+        if (getenv("TB_NO_SYMBOL_PRUNE") == NULL) {
+            tb_prune_unused_symbols(m);
+        }
         e = fn[m->target_system](m, dst_arena, find_debug_format(debug_fmt));
     }
     return e;
